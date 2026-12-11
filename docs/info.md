@@ -1,21 +1,15 @@
 ## How it works
 
-`tt_um_mxfp4_systolic` is a zero-buffer streaming 3×3 MXFP4 (E2M1) tensor core.
+`tt_um_vector_sfu` is an 8-opcode programmable vector Special Function Unit (SFU) and 24-bit Ozaki limb recombiner for GF180MCU (`1x1` tile) at 25 MHz:
 
-1. **Command Protocol (`uio[7:0]`, `bus_dir = 0`):**
-   - `2'b00` (`PING`): Latches `0xA55A` into result bytes `0..1` and `0` into bytes `2..5`, asserting `res_pkt_valid` (`uo_out[3]`).
-   - `2'b01` (`LOAD_WEIGHTS`): Loads 9 4-bit weights (5 bytes, 2 nibbles/byte) into the 3×3 array.
-   - `2'b10` (`GEMM_STREAM`): Accepts a signed 4-bit `SCALE_BYTE` (`bits[3:0]`, `-8..+7`), then streams packed 4-bit activation vectors (3 nibbles per step, 2 nibbles/byte) on `bus_strobe` rising edges into three 16-bit signed accumulators.
-   - `2'b11` (`CLEAR_ACC`): Clears all three 16-bit accumulators and `ovf_flag`.
-2. **Post-Accumulation Scaling (`scale_commit`):** Pulsing `ui_in[7]` runs a shared 16-bit saturating barrel shifter across the 3 rows over 3 cycles (`core_busy = 1`), then asserts `res_pkt_valid` (`uo_out[3]`) for 6-byte little-endian readback over `uio[7:0]` (`bus_dir = 1`).
+- `000` (`RELU`), `001` (`LEAKY_RELU`), `010` (`SILU`, 8-cycle iterative PWL sigmoid × `op_a`), `011` (`MAXPOOL/ARGMAX`), `100` (`AVGPOOL`), `101` (`EW_ADD`), `110` (`EW_MUL`, 16-cycle iterative shift-add), `111` (`OZAKI_ACC`, 24-bit signed accumulator with `<<0`, `<<4`, `<<8`, or clear).
 
 ## How to test
 
-1. Drive a 10–25 MHz clock on `clk` and pulse `rst_n` low then high.
-2. Send `CMD_CLEAR_ACC` (`0xC0`), `CMD_LOAD_WEIGHTS` (`0x40` + 5 weight bytes), and `CMD_GEMM_STREAM` (`0x80` + `SCALE_BYTE` + packed activation bytes) with `bus_strobe` pulses.
-3. Pulse `scale_commit` (`ui_in[7]`) for 1 cycle and wait 3 cycles for `res_pkt_valid` (`uo_out[3]`).
-4. Set `bus_dir = 1` (`ui_in[5] = 1`) and strobe `bus_strobe` 6 times to read the 3 × signed 16-bit little-endian results from `uio[7:0]`.
+1. Drive 10–25 MHz on `clk` and reset with `rst_n`.
+2. Write `op_a[15:0]` (2 bytes LE) and optional `op_b[15:0]` (2 bytes LE) on `uio[7:0]` with `bus_dir = 0` and `bus_strobe` pulses.
+3. Pulse `sfu_start` (`ui_in[7]`), wait for `sfu_valid` (`uo_out[5]`), and read `y_int8` (1 byte) or `acc24[23:0]` (3 bytes LE) with `bus_dir = 1`.
 
 ## External hardware
 
-None
+None — controlled directly by the stock Tiny Tapeout demo board RP2040/RP2350 over USB.

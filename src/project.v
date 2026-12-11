@@ -1,6 +1,6 @@
 `default_nettype none
 
-module tt_um_mxfp4_systolic (
+module tt_um_vector_sfu (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
     input  wire [7:0] uio_in,
@@ -11,283 +11,200 @@ module tt_um_mxfp4_systolic (
     input  wire       rst_n
 );
 
-  localparam [1:0] ST_IDLE       = 2'd0;
-  localparam [1:0] ST_LOAD_W     = 2'd1;
-  localparam [1:0] ST_STREAM_ACT = 2'd2;
-  localparam [1:0] ST_SCALE_OUT  = 2'd3;
+  localparam [2:0] OP_RELU       = 3'd0;
+  localparam [2:0] OP_LEAKY_RELU = 3'd1;
+  localparam [2:0] OP_SILU       = 3'd2;
+  localparam [2:0] OP_MAXPOOL    = 3'd3;
+  localparam [2:0] OP_AVGPOOL    = 3'd4;
+  localparam [2:0] OP_EW_ADD     = 3'd5;
+  localparam [2:0] OP_EW_MUL     = 3'd6;
+  localparam [2:0] OP_OZAKI_ACC  = 3'd7;
 
-  localparam [1:0] CMD_PING        = 2'b00;
-  localparam [1:0] CMD_LOAD_W      = 2'b01;
-  localparam [1:0] CMD_GEMM_STREAM = 2'b10;
-  localparam [1:0] CMD_CLEAR_ACC   = 2'b11;
+  wire [2:0] sfu_op     = ui_in[2:0];
+  wire [1:0] shift_cfg  = ui_in[4:3];
+  wire       bus_dir    = ui_in[5];
+  wire       bus_strobe = ui_in[6];
+  wire       sfu_start  = ui_in[7];
 
-  wire [1:0] prec_mode    = ui_in[1:0];
-  wire       scale_en     = ui_in[2];
-  wire       bus_dir      = ui_in[5];
-  wire       bus_strobe   = ui_in[6];
-  wire       scale_commit = ui_in[7];
-
-  wire eff_scale_en = scale_en && (prec_mode != 2'b11);
-
-  reg [3:0]         w [0:8];
-  reg signed [15:0] acc [0:2];
-  reg signed [3:0]  scale_shift;
-  reg [3:0]         act_buf0;
-  reg [1:0]         state;
-  reg [1:0]         pack_phase;
-  reg [1:0]         pend_col;
-  reg [1:0]         scale_idx;
-  reg [2:0]         byte_cnt;
-  reg [2:0]         perf_cycle;
-  reg               expect_scale;
-  reg               commit_pend;
-  reg               res_pkt_valid;
-  reg               ovf_flag;
+  reg signed [15:0] op_a;
+  reg signed [15:0] op_b;
+  reg signed [23:0] acc24;
+  reg signed [31:0] mul_acc;
+  reg [15:0]        mul_b;
+  reg [7:0]         y_int8;
+  reg [3:0]         argmax_idx;
+  reg [3:0]         pool_cnt;
+  reg [3:0]         mul_cnt;
+  reg [1:0]         wr_idx;
+  reg [1:0]         rd_idx;
+  reg               pool_init;
+  reg               sfu_busy;
+  reg               silu_mode;
+  reg               sfu_valid;
+  reg               sfu_sat;
   reg               bus_strobe_d;
-  reg               scale_commit_d;
+  reg               sfu_start_d;
 
-  wire bus_strobe_rise   = bus_strobe && !bus_strobe_d;
-  wire scale_commit_rise = scale_commit && !scale_commit_d;
+  wire bus_strobe_rise = bus_strobe && !bus_strobe_d;
+  wire sfu_start_rise  = sfu_start && !sfu_start_d;
 
-  function [1:0] e2m1_exp;
-    input [2:0] n;
-    begin
-      case (n)
-        3'd2, 3'd5: e2m1_exp = 2'd1;
-        3'd4, 3'd7: e2m1_exp = 2'd2;
-        3'd6:       e2m1_exp = 2'd3;
-        default:    e2m1_exp = 2'd0;
-      endcase
-    end
-  endfunction
+  wire [3:0] rsh = (shift_cfg == 2'd0) ? 4'd4 :
+                   (shift_cfg == 2'd1) ? 4'd6 :
+                   (shift_cfg == 2'd2) ? 4'd8 : 4'd10;
 
-  function signed [8:0] mac_prod_e2m1;
-    input [3:0] wn;
-    input [3:0] an;
-    reg         mw, ma;
-    reg [2:0]   esum;
-    reg [7:0]   base, pmag;
-    begin
-      if ((wn[2:0] == 3'd0) || (an[2:0] == 3'd0)) begin
-        pmag = 8'd0;
-      end else begin
-        mw   = wn[0] && (wn[2] || wn[1]);
-        ma   = an[0] && (an[2] || an[1]);
-        esum = {1'b0, e2m1_exp(wn[2:0])} + {1'b0, e2m1_exp(an[2:0])};
-        base = (mw && ma) ? 8'd9 : ((mw || ma) ? 8'd3 : 8'd1);
-        pmag = base << esum;
-      end
-      mac_prod_e2m1 = (wn[3] ^ an[3]) ? -$signed({1'b0, pmag}) : $signed({1'b0, pmag});
-    end
-  endfunction
+  wire signed [15:0] sig_raw = 16'sd128 + {{3{op_a[15]}}, op_a[15:3]};
+  wire [7:0]         sig_8   = (sig_raw < 16'sd0) ? 8'd0 :
+                               (sig_raw > 16'sd255) ? 8'd255 : sig_raw[7:0];
 
-  wire mac_from_pend = (pend_col != 2'd0);
-  wire [1:0] mac_col = mac_from_pend
-                     ? ((pend_col == 2'd3) ? 2'd0 : pend_col)
-                     : ((pack_phase == 2'd0) ? 2'd0 :
-                        (pack_phase == 2'd1) ? 2'd2 : 2'd1);
-  wire [3:0] mac_act = mac_from_pend ? act_buf0 : uio_in[3:0];
+  wire signed [31:0] mul_shifted = mul_acc >>> (silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh});
+  wire               mul_sat_c   = (mul_shifted > 32'sd127) || (mul_shifted < -32'sd128);
+  wire [7:0]         mul_int8_c  = (mul_shifted > 32'sd127) ? 8'h7F :
+                                   (mul_shifted < -32'sd128) ? 8'h80 : mul_shifted[7:0];
 
-  wire [3:0] w_r0 = (mac_col == 2'd0) ? w[0] : ((mac_col == 2'd1) ? w[1] : w[2]);
-  wire [3:0] w_r1 = (mac_col == 2'd0) ? w[3] : ((mac_col == 2'd1) ? w[4] : w[5]);
-  wire [3:0] w_r2 = (mac_col == 2'd0) ? w[6] : ((mac_col == 2'd1) ? w[7] : w[8]);
+  wire signed [23:0] oz_term = (shift_cfg == 2'd0) ? {{8{op_a[15]}}, op_a} :
+                               (shift_cfg == 2'd1) ? {{4{op_a[15]}}, op_a, 4'd0} :
+                                                     {op_a, 8'd0};
+  wire signed [24:0] oz_sum  = {acc24[23], acc24} + {oz_term[23], oz_term};
+  wire               oz_ovf  = (oz_sum > 25'sd8388607) || (oz_sum < -25'sd8388608);
+  wire signed [23:0] oz_sat  = (oz_sum > 25'sd8388607) ? 24'sh7FFFFF :
+                               (oz_sum < -25'sd8388608) ? -24'sh800000 : oz_sum[23:0];
 
-  wire signed [8:0] p_r0 = mac_prod_e2m1(w_r0, mac_act);
-  wire signed [8:0] p_r1 = mac_prod_e2m1(w_r1, mac_act);
-  wire signed [8:0] p_r2 = mac_prod_e2m1(w_r2, mac_act);
+  wire signed [23:0] avg_next = acc24 + {{8{op_a[15]}}, op_a};
+  wire signed [23:0] avg_sh   = avg_next >>> rsh;
+  wire signed [15:0] max_next = (!pool_init || (op_a > $signed(acc24[15:0]))) ? op_a : $signed(acc24[15:0]);
+  wire signed [15:0] max_sh   = max_next >>> rsh;
+  wire signed [16:0] add_sum  = {op_a[15], op_a} + {op_b[15], op_b};
+  wire signed [16:0] add_sh   = add_sum >>> rsh;
+  wire signed [15:0] relu_in  = (op_a < 16'sd0) ? 16'sd0 : op_a;
+  wire signed [15:0] relu_sh  = relu_in >>> rsh;
+  wire signed [15:0] lrelu_in = (op_a < 16'sd0) ? (op_a >>> 3) : op_a;
+  wire signed [15:0] lrelu_sh = lrelu_in >>> rsh;
 
-  wire [3:0]         rsh       = 4'd0 - scale_shift[3:0];
-  wire signed [22:0] shifted_l = {{7{acc[0][15]}}, acc[0]} << scale_shift[2:0];
-  wire               left_ovf  = (shifted_l[22:15] != {8{acc[0][15]}});
+  wire signed [23:0] comb_val = (sfu_op == OP_RELU)       ? {{8{relu_sh[15]}}, relu_sh} :
+                                (sfu_op == OP_LEAKY_RELU) ? {{8{lrelu_sh[15]}}, lrelu_sh} :
+                                (sfu_op == OP_MAXPOOL)    ? {{8{max_sh[15]}}, max_sh} :
+                                (sfu_op == OP_AVGPOOL)    ? avg_sh :
+                                                            {{7{add_sh[16]}}, add_sh};
 
-  reg signed [15:0] scaled_out;
-  reg               scaled_ovf;
-  always @(*) begin
-    if (!eff_scale_en || (scale_shift == 4'sd0)) begin
-      scaled_out = acc[0];
-      scaled_ovf = 1'b0;
-    end else if (scale_shift[3]) begin
-      scaled_out = acc[0] >>> rsh;
-      scaled_ovf = 1'b0;
-    end else if (left_ovf) begin
-      scaled_out = acc[0][15] ? 16'sh8000 : 16'sh7FFF;
-      scaled_ovf = 1'b1;
-    end else begin
-      scaled_out = shifted_l[15:0];
-      scaled_ovf = 1'b0;
-    end
-  end
+  wire       comb_sat_c  = (comb_val > 24'sd127) || (comb_val < -24'sd128);
+  wire [7:0] comb_int8_c = (comb_val > 24'sd127) ? 8'h7F :
+                           (comb_val < -24'sd128) ? 8'h80 : comb_val[7:0];
 
-  integer i;
+  wire signed [31:0] mul_step_add = mul_b[0] ? (mul_acc + ({{16{op_a[15]}}, op_a} <<< mul_cnt)) : mul_acc;
+  wire signed [31:0] mul_step_fin = (!silu_mode && (mul_cnt == 4'd15) && mul_b[0]) ?
+                                    (mul_acc - ({{16{op_a[15]}}, op_a} <<< 4'd15)) : mul_step_add;
+
   always @(posedge clk) begin
     if (!rst_n) begin
-      for (i = 0; i < 9; i = i + 1)
-        w[i] <= 4'd0;
-      acc[0]         <= 16'sd0;
-      acc[1]         <= 16'sd0;
-      acc[2]         <= 16'sd0;
-      scale_shift    <= 4'sd0;
-      act_buf0       <= 4'd0;
-      state          <= ST_IDLE;
-      pack_phase     <= 2'd0;
-      pend_col       <= 2'd0;
-      scale_idx      <= 2'd0;
-      byte_cnt       <= 3'd0;
-      perf_cycle     <= 3'd0;
-      expect_scale   <= 1'b0;
-      commit_pend    <= 1'b0;
-      res_pkt_valid  <= 1'b0;
-      ovf_flag       <= 1'b0;
-      bus_strobe_d   <= 1'b0;
-      scale_commit_d <= 1'b0;
+      op_a         <= 16'sd0;
+      op_b         <= 16'sd0;
+      acc24        <= 24'sd0;
+      mul_acc      <= 32'sd0;
+      mul_b        <= 16'd0;
+      y_int8       <= 8'd0;
+      argmax_idx   <= 4'd0;
+      pool_cnt     <= 4'd0;
+      mul_cnt      <= 4'd0;
+      wr_idx       <= 2'd0;
+      rd_idx       <= 2'd0;
+      pool_init    <= 1'b0;
+      sfu_busy     <= 1'b0;
+      silu_mode    <= 1'b0;
+      sfu_valid    <= 1'b0;
+      sfu_sat      <= 1'b0;
+      bus_strobe_d <= 1'b0;
+      sfu_start_d  <= 1'b0;
     end else begin
-      bus_strobe_d   <= bus_strobe;
-      scale_commit_d <= scale_commit;
+      bus_strobe_d <= bus_strobe;
+      sfu_start_d  <= sfu_start;
 
-      if (state == ST_SCALE_OUT) begin
-        acc[0] <= acc[1];
-        acc[1] <= acc[2];
-        acc[2] <= scaled_out;
-        if (scaled_ovf)
-          ovf_flag <= 1'b1;
-        if (scale_idx == 2'd2) begin
-          state         <= ST_IDLE;
-          res_pkt_valid <= 1'b1;
-          scale_idx     <= 2'd0;
+      if (!bus_dir)
+        rd_idx <= 2'd0;
+      else if (bus_strobe_rise)
+        rd_idx <= (rd_idx == 2'd2) ? 2'd0 : (rd_idx + 2'd1);
+
+      if (sfu_busy) begin
+        mul_acc <= mul_step_fin;
+        mul_b   <= {1'b0, mul_b[15:1]};
+        if ((silu_mode && (mul_cnt == 4'd7)) || (!silu_mode && (mul_cnt == 4'd15))) begin
+          sfu_busy  <= 1'b0;
+          sfu_valid <= 1'b1;
+          y_int8    <= (mul_step_fin >>> (silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh})) > 32'sd127 ? 8'h7F :
+                       ((mul_step_fin >>> (silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh})) < -32'sd128 ? 8'h80 :
+                        mul_step_fin[(silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh}) +: 8]);
+          sfu_sat   <= ((mul_step_fin >>> (silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh})) > 32'sd127) ||
+                       ((mul_step_fin >>> (silu_mode ? (5'd8 + {1'b0, rsh}) : {1'b0, rsh})) < -32'sd128);
         end else begin
-          scale_idx <= scale_idx + 2'd1;
+          mul_cnt <= mul_cnt + 4'd1;
         end
-      end else if (bus_dir) begin
-        if (bus_strobe_rise) begin
-          acc[0] <= {acc[1][7:0], acc[0][15:8]};
-          acc[1] <= {acc[2][7:0], acc[1][15:8]};
-          acc[2] <= {acc[0][7:0], acc[2][15:8]};
+      end else if (sfu_start_rise) begin
+        wr_idx <= 2'd0;
+        rd_idx <= 2'd0;
+        if (sfu_op == OP_SILU) begin
+          sfu_busy  <= 1'b1;
+          silu_mode <= 1'b1;
+          mul_cnt   <= 4'd0;
+          mul_acc   <= 32'sd0;
+          mul_b     <= {8'd0, sig_8};
+          sfu_valid <= 1'b0;
+        end else if (sfu_op == OP_EW_MUL) begin
+          sfu_busy  <= 1'b1;
+          silu_mode <= 1'b0;
+          mul_cnt   <= 4'd0;
+          mul_acc   <= 32'sd0;
+          mul_b     <= op_b;
+          sfu_valid <= 1'b0;
+        end else if (sfu_op == OP_OZAKI_ACC) begin
+          if (shift_cfg == 2'd3) begin
+            acc24      <= 24'sd0;
+            pool_init  <= 1'b0;
+            pool_cnt   <= 4'd0;
+            argmax_idx <= 4'd0;
+            sfu_sat    <= 1'b0;
+            sfu_valid  <= 1'b0;
+          end else begin
+            acc24     <= oz_sat;
+            sfu_sat   <= sfu_sat || oz_ovf;
+            sfu_valid <= 1'b1;
+          end
+        end else begin
+          y_int8    <= comb_int8_c;
+          sfu_sat   <= comb_sat_c;
+          sfu_valid <= 1'b1;
+          if (sfu_op == OP_MAXPOOL) begin
+            acc24[15:0] <= max_next;
+            if (!pool_init || (op_a > $signed(acc24[15:0])))
+              argmax_idx <= pool_cnt;
+            pool_init <= 1'b1;
+            pool_cnt  <= pool_cnt + 4'd1;
+          end else if (sfu_op == OP_AVGPOOL) begin
+            acc24 <= avg_next;
+          end
         end
-      end else if (mac_from_pend) begin
-        acc[0]   <= acc[0] + {{7{p_r0[8]}}, p_r0};
-        acc[1]   <= acc[1] + {{7{p_r1[8]}}, p_r1};
-        acc[2]   <= acc[2] + {{7{p_r2[8]}}, p_r2};
-        if (pend_col == 2'd2)
-          perf_cycle <= perf_cycle + 3'd1;
-        pend_col <= 2'd0;
-        if (commit_pend || scale_commit_rise) begin
-          state         <= ST_SCALE_OUT;
-          scale_idx     <= 2'd0;
-          ovf_flag      <= 1'b0;
-          res_pkt_valid <= 1'b0;
-          commit_pend   <= 1'b0;
-        end
-      end else if (scale_commit_rise) begin
-        state         <= ST_SCALE_OUT;
-        scale_idx     <= 2'd0;
-        ovf_flag      <= 1'b0;
-        res_pkt_valid <= 1'b0;
-      end else if (bus_strobe_rise) begin
-        case (state)
-          ST_IDLE: begin
-            case (uio_in[7:6])
-              CMD_PING: begin
-                acc[0]        <= 16'hA55A;
-                acc[1]        <= 16'sd0;
-                acc[2]        <= 16'sd0;
-                res_pkt_valid <= 1'b1;
-              end
-              CMD_LOAD_W: begin
-                state         <= ST_LOAD_W;
-                byte_cnt      <= 3'd0;
-                res_pkt_valid <= 1'b0;
-              end
-              CMD_GEMM_STREAM: begin
-                state         <= ST_STREAM_ACT;
-                expect_scale  <= 1'b1;
-                pack_phase    <= 2'd0;
-                pend_col      <= 2'd0;
-                commit_pend   <= 1'b0;
-                res_pkt_valid <= 1'b0;
-                perf_cycle    <= 3'd0;
-              end
-              CMD_CLEAR_ACC: begin
-                acc[0]        <= 16'sd0;
-                acc[1]        <= 16'sd0;
-                acc[2]        <= 16'sd0;
-                ovf_flag      <= 1'b0;
-                perf_cycle    <= 3'd0;
-                res_pkt_valid <= 1'b0;
-              end
-            endcase
-          end
-
-          ST_LOAD_W: begin
-            case (byte_cnt)
-              3'd0: begin
-                w[0]     <= uio_in[3:0];
-                w[1]     <= uio_in[7:4];
-                byte_cnt <= 3'd1;
-              end
-              3'd1: begin
-                w[2]     <= uio_in[3:0];
-                w[3]     <= uio_in[7:4];
-                byte_cnt <= 3'd2;
-              end
-              3'd2: begin
-                w[4]     <= uio_in[3:0];
-                w[5]     <= uio_in[7:4];
-                byte_cnt <= 3'd3;
-              end
-              3'd3: begin
-                w[6]     <= uio_in[3:0];
-                w[7]     <= uio_in[7:4];
-                byte_cnt <= 3'd4;
-              end
-              default: begin
-                w[8]  <= uio_in[3:0];
-                state <= ST_IDLE;
-              end
-            endcase
-          end
-
-          ST_STREAM_ACT: begin
-            if (expect_scale) begin
-              scale_shift  <= uio_in[3:0];
-              expect_scale <= 1'b0;
-            end else begin
-              acc[0]   <= acc[0] + {{7{p_r0[8]}}, p_r0};
-              acc[1]   <= acc[1] + {{7{p_r1[8]}}, p_r1};
-              acc[2]   <= acc[2] + {{7{p_r2[8]}}, p_r2};
-              act_buf0 <= uio_in[7:4];
-              case (pack_phase)
-                2'd0: begin
-                  pend_col   <= 2'd1;
-                  pack_phase <= 2'd1;
-                end
-                2'd1: begin
-                  perf_cycle <= perf_cycle + 3'd1;
-                  pend_col   <= 2'd3;
-                  pack_phase <= 2'd2;
-                end
-                default: begin
-                  pend_col   <= 2'd2;
-                  pack_phase <= 2'd0;
-                end
-              endcase
-            end
-          end
-
-          default: state <= ST_IDLE;
+      end else if (bus_strobe_rise && !bus_dir) begin
+        case (wr_idx)
+          2'd0: op_a[7:0]  <= uio_in;
+          2'd1: op_a[15:8] <= uio_in;
+          2'd2: op_b[7:0]  <= uio_in;
+          2'd3: op_b[15:8] <= uio_in;
         endcase
+        wr_idx <= wr_idx + 2'd1;
       end
     end
   end
 
-  assign uo_out[2:0] = perf_cycle;
-  assign uo_out[3]   = res_pkt_valid;
-  assign uo_out[4]   = (state == ST_SCALE_OUT);
-  assign uo_out[5]   = ovf_flag;
-  assign uo_out[7:6] = state;
+  assign uo_out[3:0] = sfu_busy ? mul_cnt : argmax_idx;
+  assign uo_out[4]   = sfu_busy;
+  assign uo_out[5]   = sfu_valid;
+  assign uo_out[6]   = sfu_sat;
+  assign uo_out[7]   = 1'b0;
 
-  assign uio_out = acc[0][7:0];
+  assign uio_out = (sfu_op != OP_OZAKI_ACC) ? y_int8 :
+                   (rd_idx == 2'd0) ? acc24[7:0] :
+                   (rd_idx == 2'd1) ? acc24[15:8] :
+                                      acc24[23:16];
   assign uio_oe  = {8{bus_dir}};
 
-  wire _unused = &{ena, ui_in[4:3], 1'b0};
+  wire _unused = &{ena, mul_shifted, mul_sat_c, mul_int8_c, 1'b0};
 
 endmodule

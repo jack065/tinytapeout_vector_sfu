@@ -1,17 +1,17 @@
 # Tiny Tapeout project information
 project:
-  title:        "Streaming 3x3 MXFP4 Tensor Core"
-  author:       "jack065"
-  discord:      "y0dar"
-  description:  "Zero-buffer streaming 3x3 MXFP4 systolic tensor core with shared 16-bit saturating barrel shifter"
+  title:        "8-Opcode Vector SFU & 24-Bit Ozaki Recombiner"
+  author:       "wong"
+  discord:      ""
+  description:  "Programmable vector SFU (ReLU, LeakyReLU, SiLU, MaxPool, AvgPool, Add, Mul) and 24-bit Ozaki limb recombiner"
   language:     "Verilog"
   clock_hz:     25000000
 
   # How many tiles your design occupies? A single tile is about 340x160 uM.
-  tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 3x4 or 4x4
+  tiles: "1x1"
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
-  top_module:  "tt_um_mxfp4_systolic"
+  top_module:  "tt_um_vector_sfu"
 
   # List your project's source files here.
   # Source files must be in ./src and you must list each source file separately, one per line.
@@ -23,24 +23,24 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "prec_mode[0]"
-  ui[1]: "prec_mode[1]"
-  ui[2]: "scale_en"
-  ui[3]: "rsvd_in[0]"
-  ui[4]: "rsvd_in[1]"
+  ui[0]: "sfu_op[0]"
+  ui[1]: "sfu_op[1]"
+  ui[2]: "sfu_op[2]"
+  ui[3]: "shift_cfg[0]"
+  ui[4]: "shift_cfg[1]"
   ui[5]: "bus_dir"
   ui[6]: "bus_strobe"
-  ui[7]: "scale_commit"
+  ui[7]: "sfu_start"
 
   # Outputs
-  uo[0]: "perf_cycle[0]"
-  uo[1]: "perf_cycle[1]"
-  uo[2]: "perf_cycle[2]"
-  uo[3]: "res_pkt_valid"
-  uo[4]: "core_busy"
-  uo[5]: "ovf_flag"
-  uo[6]: "array_state[0]"
-  uo[7]: "array_state[1]"
+  uo[0]: "argmax_idx[0]"
+  uo[1]: "argmax_idx[1]"
+  uo[2]: "argmax_idx[2]"
+  uo[3]: "argmax_idx[3]"
+  uo[4]: "sfu_busy"
+  uo[5]: "sfu_valid"
+  uo[6]: "sfu_sat"
+  uo[7]: "rsvd_out"
 
   # Bidirectional pins
   uio[0]: "host_data[0]"

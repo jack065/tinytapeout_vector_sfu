@@ -58,23 +58,15 @@ module tt_um_vector_sfu (
   wire signed [31:0] mul_next = {sum17, mul_acc[15:1]};
 
   wire signed [31:0] mul_val = silu_mode ? {{16{mul_next[31]}}, mul_next[31:16]} : mul_next;
-  wire signed [27:0] mul_sh  = (shift_cfg == 2'd0) ? mul_val[31:4] :
-                               (shift_cfg == 2'd1) ? {{2{mul_val[31]}}, mul_val[31:6]} :
-                               (shift_cfg == 2'd2) ? {{4{mul_val[31]}}, mul_val[31:8]} :
-                                                     {{6{mul_val[31]}}, mul_val[31:10]};
-  wire               mul_sat_c  = (mul_sh > 28'sd127) || (mul_sh < -28'sd128);
-  wire [7:0]         mul_int8_c = (mul_sh > 28'sd127) ? 8'h7F :
-                                  (mul_sh < -28'sd128) ? 8'h80 : mul_sh[7:0];
 
-  wire signed [23:0] oz_term = (shift_cfg == 2'd0) ? {{8{op_a[15]}}, op_a} :
-                               (shift_cfg == 2'd1) ? {{4{op_a[15]}}, op_a, 4'd0} :
-                                                     {op_a, 8'd0};
-  wire signed [24:0] oz_sum  = {acc24[23], acc24} + {oz_term[23], oz_term};
-  wire               oz_ovf  = (oz_sum > 25'sd8388607) || (oz_sum < -25'sd8388608);
-  wire signed [23:0] oz_sat  = (oz_sum > 25'sd8388607) ? 24'sh7FFFFF :
-                               (oz_sum < -25'sd8388608) ? -24'sh800000 : oz_sum[23:0];
+  wire signed [23:0] acc_term = ((sfu_op == OP_AVGPOOL) || (shift_cfg == 2'd0)) ? {{8{op_a[15]}}, op_a} :
+                                (shift_cfg == 2'd1) ? {{4{op_a[15]}}, op_a, 4'd0} :
+                                                      {op_a, 8'd0};
+  wire signed [24:0] acc_sum  = {acc24[23], acc24} + {acc_term[23], acc_term};
+  wire               oz_ovf   = (acc_sum > 25'sd8388607) || (acc_sum < -25'sd8388608);
+  wire signed [23:0] oz_sat   = (acc_sum > 25'sd8388607) ? 24'sh7FFFFF :
+                                (acc_sum < -25'sd8388608) ? -24'sh800000 : acc_sum[23:0];
 
-  wire signed [23:0] avg_next = acc24 + {{8{op_a[15]}}, op_a};
   wire signed [15:0] max_next = (!pool_init || (op_a > $signed(acc24[15:0]))) ? op_a : $signed(acc24[15:0]);
   wire signed [16:0] add_sum  = {op_a[15], op_a} + {op_b[15], op_b};
   wire signed [15:0] relu_in  = (op_a < 16'sd0) ? 16'sd0 : op_a;
@@ -86,19 +78,20 @@ module tt_um_vector_sfu (
       OP_RELU:       comb_pre = {{8{relu_in[15]}}, relu_in};
       OP_LEAKY_RELU: comb_pre = {{8{lrelu_in[15]}}, lrelu_in};
       OP_MAXPOOL:    comb_pre = {{8{max_next[15]}}, max_next};
-      OP_AVGPOOL:    comb_pre = avg_next;
+      OP_AVGPOOL:    comb_pre = acc_sum[23:0];
       OP_EW_ADD:     comb_pre = {{7{add_sum[16]}}, add_sum};
       default:       comb_pre = 24'sd0;
     endcase
   end
 
-  wire signed [19:0] comb_val = (shift_cfg == 2'd0) ? comb_pre[23:4] :
-                                (shift_cfg == 2'd1) ? {{2{comb_pre[23]}}, comb_pre[23:6]} :
-                                (shift_cfg == 2'd2) ? {{4{comb_pre[23]}}, comb_pre[23:8]} :
-                                                      {{6{comb_pre[23]}}, comb_pre[23:10]};
-  wire               comb_sat_c  = (comb_val > 20'sd127) || (comb_val < -20'sd128);
-  wire [7:0]         comb_int8_c = (comb_val > 20'sd127) ? 8'h7F :
-                                   (comb_val < -20'sd128) ? 8'h80 : comb_val[7:0];
+  wire signed [31:0] sh_in  = sfu_busy ? mul_val : {{8{comb_pre[23]}}, comb_pre};
+  wire signed [27:0] sh_out = (shift_cfg == 2'd0) ? sh_in[31:4] :
+                              (shift_cfg == 2'd1) ? {{2{sh_in[31]}}, sh_in[31:6]} :
+                              (shift_cfg == 2'd2) ? {{4{sh_in[31]}}, sh_in[31:8]} :
+                                                    {{6{sh_in[31]}}, sh_in[31:10]};
+  wire               sat_c  = (sh_out > 28'sd127) || (sh_out < -28'sd128);
+  wire [7:0]         int8_c = (sh_out > 28'sd127) ? 8'h7F :
+                              (sh_out < -28'sd128) ? 8'h80 : sh_out[7:0];
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -134,8 +127,8 @@ module tt_um_vector_sfu (
         if ((silu_mode && (mul_cnt == 4'd7)) || (!silu_mode && (mul_cnt == 4'd15))) begin
           sfu_busy  <= 1'b0;
           sfu_valid <= 1'b1;
-          y_int8    <= mul_int8_c;
-          sfu_sat   <= mul_sat_c;
+          y_int8    <= int8_c;
+          sfu_sat   <= sat_c;
         end else begin
           mul_cnt <= mul_cnt + 4'd1;
         end
@@ -169,8 +162,8 @@ module tt_um_vector_sfu (
             sfu_valid <= 1'b1;
           end
         end else begin
-          y_int8    <= comb_int8_c;
-          sfu_sat   <= comb_sat_c;
+          y_int8    <= int8_c;
+          sfu_sat   <= sat_c;
           sfu_valid <= 1'b1;
           if (sfu_op == OP_MAXPOOL) begin
             acc24[15:0] <= max_next;
@@ -179,7 +172,7 @@ module tt_um_vector_sfu (
             pool_init <= 1'b1;
             pool_cnt  <= pool_cnt + 4'd1;
           end else if (sfu_op == OP_AVGPOOL) begin
-            acc24 <= avg_next;
+            acc24 <= acc_sum[23:0];
           end
         end
       end else if (bus_strobe_rise && !bus_dir) begin
@@ -206,6 +199,6 @@ module tt_um_vector_sfu (
                                       acc24[23:16];
   assign uio_oe  = {8{bus_dir}};
 
-  wire _unused = &{ena, mul_acc[0], mul_val[3:0], comb_pre[3:0], 1'b0};
+  wire _unused = &{ena, mul_acc[0], sh_in[3:0], 1'b0};
 
 endmodule

@@ -1,8 +1,8 @@
 # Tiny Tapeout project information
 project:
   title:        "8-Opcode Vector SFU & 24-Bit Ozaki Recombiner"
-  author:       "wong"
-  discord:      ""
+  author:       "jack065"
+  discord:      "y0dar"
   description:  "Programmable vector SFU (ReLU, LeakyReLU, SiLU, MaxPool, AvgPool, Add, Mul) and 24-bit Ozaki limb recombiner"
   language:     "Verilog"
   clock_hz:     25000000

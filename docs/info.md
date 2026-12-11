@@ -1,6 +1,6 @@
 ## How it works
 
-`tt_um_vector_sfu` is an 8-opcode programmable vector Special Function Unit (SFU) and 24-bit Ozaki limb recombiner for GF180MCU (`1x1` tile) at 25 MHz:
+`tt_um_vector_sfu` is an 8-opcode programmable vector Special Function Unit (SFU) and 24-bit Ozaki limb recombiner.
 
 - `000` (`RELU`), `001` (`LEAKY_RELU`), `010` (`SILU`, 8-cycle iterative PWL sigmoid × `op_a`), `011` (`MAXPOOL/ARGMAX`), `100` (`AVGPOOL`), `101` (`EW_ADD`), `110` (`EW_MUL`, 16-cycle iterative shift-add), `111` (`OZAKI_ACC`, 24-bit signed accumulator with `<<0`, `<<4`, `<<8`, or clear).
 
@@ -12,4 +12,4 @@
 
 ## External hardware
 
-None — controlled directly by the stock Tiny Tapeout demo board RP2040/RP2350 over USB.
+None.

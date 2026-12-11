@@ -30,7 +30,6 @@ module tt_um_vector_sfu (
   reg signed [15:0] op_b;
   reg signed [23:0] acc24;
   reg signed [31:0] mul_acc;
-  reg [15:0]        mul_b;
   reg [7:0]         y_int8;
   reg [3:0]         argmax_idx;
   reg [3:0]         pool_cnt;
@@ -55,7 +54,7 @@ module tt_um_vector_sfu (
   wire               is_sub   = !silu_mode && (mul_cnt == 4'd15);
   wire signed [16:0] hi17     = {mul_acc[31], mul_acc[31:16]};
   wire signed [16:0] a17      = {op_a[15], op_a};
-  wire signed [16:0] sum17    = mul_b[0] ? (is_sub ? (hi17 - a17) : (hi17 + a17)) : hi17;
+  wire signed [16:0] sum17    = op_b[0] ? (is_sub ? (hi17 - a17) : (hi17 + a17)) : hi17;
   wire signed [31:0] mul_next = {sum17, mul_acc[15:1]};
 
   wire signed [31:0] mul_val = silu_mode ? {{16{mul_next[31]}}, mul_next[31:16]} : mul_next;
@@ -107,7 +106,6 @@ module tt_um_vector_sfu (
       op_b         <= 16'sd0;
       acc24        <= 24'sd0;
       mul_acc      <= 32'sd0;
-      mul_b        <= 16'd0;
       y_int8       <= 8'd0;
       argmax_idx   <= 4'd0;
       pool_cnt     <= 4'd0;
@@ -132,7 +130,7 @@ module tt_um_vector_sfu (
 
       if (sfu_busy) begin
         mul_acc <= mul_next;
-        mul_b   <= {1'b0, mul_b[15:1]};
+        op_b    <= {1'b0, op_b[15:1]};
         if ((silu_mode && (mul_cnt == 4'd7)) || (!silu_mode && (mul_cnt == 4'd15))) begin
           sfu_busy  <= 1'b0;
           sfu_valid <= 1'b1;
@@ -149,14 +147,13 @@ module tt_um_vector_sfu (
           silu_mode <= 1'b1;
           mul_cnt   <= 4'd0;
           mul_acc   <= 32'sd0;
-          mul_b     <= {8'd0, sig_8};
+          op_b      <= {8'd0, sig_8};
           sfu_valid <= 1'b0;
         end else if (sfu_op == OP_EW_MUL) begin
           sfu_busy  <= 1'b1;
           silu_mode <= 1'b0;
           mul_cnt   <= 4'd0;
           mul_acc   <= 32'sd0;
-          mul_b     <= op_b;
           sfu_valid <= 1'b0;
         end else if (sfu_op == OP_OZAKI_ACC) begin
           if (shift_cfg == 2'd3) begin
@@ -209,6 +206,6 @@ module tt_um_vector_sfu (
                                       acc24[23:16];
   assign uio_oe  = {8{bus_dir}};
 
-  wire _unused = &{ena, 1'b0};
+  wire _unused = &{ena, mul_acc[0], mul_val[3:0], comb_pre[3:0], 1'b0};
 
 endmodule
